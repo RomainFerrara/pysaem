@@ -82,9 +82,10 @@ def test_a_record_predicted_near_zero_is_left_out():
     eng = two_doses(n=10)
     sim = post.simulate(eng, 30)
     p = population_prediction(eng)
-    p[0], p[1], p[2] = 0.0, p[1] * 1e-4, p[2] * 1e-2
+    p[0], p[1], p[2] = 0.0, p[1] * 1e-5, p[2] * 1e-2
     table, read = post.vpc(eng, sim, pop_pred=p)
-    # at 0 and below 1/1000 of its bin's median: out; a hundredth of it: kept
+    # the median of each bin is the low dose's prediction, a tenth of this subject's: p[1] is then
+    # 1/10000 of it, out; p[2] is 1/10 of it, kept; 1e-4 would sit on the 1/1000 limit itself
     assert np.isnan(read[:2]).all() and np.isfinite(read[2:]).all()
     assert table["n"].sum() == eng.data.n_obs - 2
 
