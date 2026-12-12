@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use PySAEM, please cite it as below."
 type: software
 title: "PySAEM: nonlinear mixed-effects models of ordinary differential equations in Python"
-version: 0.3.0
-date-released: "2026-11-25"
+version: 0.3.1
+date-released: "2026-12-12"
 license: MIT
 repository-code: "https://github.com/RomainFerrara/pysaem"
 url: "https://pysaem.readthedocs.io"
