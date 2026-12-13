@@ -35,7 +35,10 @@ def theta_index(eng: Engine) -> list:
     idx = []
     for j in np.flatnonzero(eng.iiv):
         idx += [("coef", j, c) for c in np.flatnonzero(eng.coef_free[j])]
-    idx += [("omega", j, 0) for j in np.flatnonzero(eng.iiv & eng.omega_free) if eng.tie[j] == j]
+    for j in np.flatnonzero(eng.iiv & eng.omega_free):
+        if eng.tie[j] == j:
+            # with omega_by, one entry per level
+            idx += [("omega", j, level) for level in range(1 + len(eng.omega_extra.get(j, ())))]
     idx += [("corr", j, k) for j, k in eng.corr_pairs if (j, k) not in eng.corr_boundary]
     for j in np.flatnonzero(~eng.iiv):
         idx += [("coef0", j, c) for c in np.flatnonzero(eng.coef_free[j])]
@@ -47,7 +50,7 @@ def theta_index(eng: Engine) -> list:
 def theta_name(eng: Engine, entry) -> str:
     kind, j, c = entry
     if kind == "omega":
-        return eng.omega_name(j)
+        return eng.omega_name(j, c)
     if kind == "corr":
         return f"corr_{eng.names[j]}_{eng.names[c]}"
     if kind == "err":
@@ -112,7 +115,7 @@ class _Marginal:
         if kind in ("coef", "coef0"):
             return eng.coef[j][c]
         if kind == "omega":
-            return math.log(eng.omega[j])
+            return math.log(eng.omega[j] if c == 0 else eng.omega_extra[j][c - 1])
         if kind == "corr":
             return math.atanh(eng.corr[j, c])
         return math.log(eng.ea[j] if c == "a" else eng.eb[j])
@@ -122,6 +125,8 @@ class _Marginal:
         eng = self.eng
         if kind in ("coef", "coef0"):
             eng.coef[j][c] = u
+        elif kind == "omega" and c > 0:
+            eng.omega_extra[j][c - 1] = math.exp(u)
         elif kind == "omega":
             # a gamma moves the sd of every occasion of its parameter
             eng.omega[eng.tie == j] = math.exp(u)
@@ -318,9 +323,9 @@ def modes(eng: Engine, start: np.ndarray) -> np.ndarray:
     if ns == 0:
         return eta
     mean = eng.mean()
-    w = eng.omega[sampled]
-    cov, _, prec = eng.prior(eng.omega, sampled)
-    cov, prec = cov[np.ix_(sampled, sampled)], prec[np.ix_(sampled, sampled)]
+    # per subject (subjects, sampled): the sds and the prior of its levels
+    w = eng.omega_matrix()[:, sampled]
+    cov, _, prec = eng.prior_subjects(eng.omega, sampled)
 
     def at(x, wanted):
         # a subject whose search has ended is not solved again: a row that is not finite ends
@@ -334,7 +339,7 @@ def modes(eng: Engine, start: np.ndarray) -> np.ndarray:
 
     def objective(x, wanted):
         u = eng.nll(eng.predict(at(x, wanted))[0])[0]
-        return u + 0.5 * np.einsum("na,ab,nb->n", x, prec, x)
+        return u + 0.5 * np.einsum("na,nab,nb->n", x, prec, x)
 
     def gradient(x, wanted):
         if eng.sensitivities == "exact":
@@ -342,12 +347,12 @@ def modes(eng: Engine, start: np.ndarray) -> np.ndarray:
             c1 = _score_terms(eng, f)[0][0]
             g = np.zeros((N, ns))
             np.add.at(g, eng.obs_subject, -c1[:, None] * raw[0])
-            return g + x @ prec
+            return g + np.einsum("nab,nb->na", prec, x)
         g = np.empty_like(x)
         for a in range(ns):
-            h = np.zeros(ns)
-            h[a] = 1e-3 * w[a]
-            g[:, a] = (objective(x + h, wanted) - objective(x - h, wanted)) / (2 * h[a])
+            h = np.zeros((N, ns))
+            h[:, a] = 1e-3 * w[:, a]
+            g[:, a] = (objective(x + h, wanted) - objective(x - h, wanted)) / (2 * h[:, a])
         return g
 
     everyone = np.ones(N, bool)
@@ -357,7 +362,7 @@ def modes(eng: Engine, start: np.ndarray) -> np.ndarray:
     x[bad] = 0.0
     f = objective(x, everyone)
     g = gradient(x, everyone)
-    H = np.repeat(cov[None], N, 0)
+    H = cov.copy()
     # without a derivative a subject keeps its start
     active = np.isfinite(f) & np.isfinite(g).all(1)
     for _ in range(60):
@@ -412,9 +417,9 @@ def loglik(eng: Engine, st: Settings, cond: Conditional):
         pred = eng.predict(mean[None])[0]
         return (-float(eng.nll(pred)[0].sum()), 0.0,
                 (np.zeros((1, N, eng.P)), np.zeros((1, N)), pred))
-    w = eng.omega[sampled]
+    w = eng.omega_matrix()[:, sampled]
     m = cond.mean[:, sampled]
-    cov = cond.cov[np.ix_(range(N), sampled, sampled)] + np.diag((1e-3 * w) ** 2)
+    cov = cond.cov[np.ix_(range(N), sampled, sampled)] + (1e-3 * w[:, :, None]) ** 2 * np.eye(ns)
     try:
         L = np.linalg.cholesky(cov)
     except np.linalg.LinAlgError:
@@ -472,7 +477,7 @@ def _report_scale(eng: Engine, entry) -> float:
         return float(jacobian(eng.tkind[j], eng.tlo[j], eng.thi[j], eng.typical()[j])) \
             if c == 0 else 1.0
     if kind == "omega":
-        return float(eng.omega[j])
+        return float(eng.omega[j] if c == 0 else eng.omega_extra[j][c - 1])
     if kind == "corr":
         return float(1 - eng.corr[j, c] ** 2)
     return float(eng.ea[j] if c == "a" else eng.eb[j])
@@ -878,8 +883,8 @@ def simulate(eng: Engine, n: int, stream: int = 3) -> Simulation:
     """
     d, model = eng.data, eng.model
     rng = np.random.default_rng([eng.seed, stream])
-    _, chol, _ = eng.prior(eng.omega, np.flatnonzero(eng.iiv))
-    eta = rng.standard_normal((n, eng.N, eng.P)) @ chol.T
+    _, chol, _, grp = eng.prior_groups(eng.omega, np.flatnonzero(eng.iiv))
+    eta = np.einsum("npq,rnq->rnp", chol[grp], rng.standard_normal((n, eng.N, eng.P)))
     phi = eng.mean() + eta
     K = len(model.hazards) if eng.on_hazard.any() else 0
     count = np.zeros((n, eng.N, K), np.int64)

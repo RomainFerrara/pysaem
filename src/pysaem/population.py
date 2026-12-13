@@ -24,6 +24,8 @@ class Parameter:
     prior, as (m, s), puts a normal prior on the typical value on its transformed scale,
     centred on the transform of m with sd s: a lognormal prior of median m for a
     lognormal parameter. The estimate is then the mode of the posterior.
+    omega_by names a categorical covariate: the random effect then has one sd per level
+    of it, each starting at omega unless omega_levels gives it by level label.
     """
 
     init: float = 1.0
@@ -38,6 +40,8 @@ class Parameter:
     gamma: float = 0.3
     gamma_fixed: bool = False
     prior: tuple | None = None
+    omega_by: str | None = None
+    omega_levels: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -103,6 +107,11 @@ class Population:
                 p.prior = (m, s)
             if p.iov and not p.gamma > 0:
                 raise ValueError(f"{name}: gamma must be positive")
+            if p.omega_by is not None and not p.iiv:
+                raise ValueError(f"{name}: omega_by needs a random effect")
+            p.omega_levels = {str(k): float(v) for k, v in (p.omega_levels or {}).items()}
+            if any(not v > 0 for v in p.omega_levels.values()):
+                raise ValueError(f"{name}: the omegas of omega_levels must be positive")
         seen = set()
         for block in self.correlations:
             for name in block:
@@ -110,6 +119,9 @@ class Population:
                     raise ValueError(f"correlation block {block}: {name} has no random effect")
                 if name in seen:
                     raise ValueError(f"{name} appears in two correlation blocks")
+                if self.parameters[name].omega_by is not None:
+                    raise ValueError(f"{name}: a random effect with omega_by cannot be in a "
+                                     "correlation block")
                 seen.add(name)
             if len(block) < 2:
                 raise ValueError(f"correlation block {block} needs at least two parameters")
@@ -128,7 +140,7 @@ class Population:
     @classmethod
     def build(cls, model: Model, *, init=None, distribution="lognormal", no_iiv=(), omega=1.0,
               error="combined1", covariates=None, correlations=None, iov=None,
-              fixed=(), prior=None) -> "Population":
+              fixed=(), prior=None, omega_by=None) -> "Population":
         """Population with one setting for all parameters, overridable by name.
 
         init, omega and distribution accept a value or a dict by parameter name;
@@ -137,8 +149,9 @@ class Population:
         name to a list of covariate names; iov maps a parameter name to the initial sd of
         its inter-occasion random effect; no_iiv lists the parameters without random effect,
         fixed those whose typical value stays at init; prior maps a parameter name to the
-        (m, s) of a prior on its typical value. A name that is not a parameter or an output of
-        the model is refused.
+        (m, s) of a prior on its typical value; omega_by maps a parameter name to the
+        categorical covariate whose levels get one omega each. A name that is not a parameter
+        or an output of the model is refused.
         """
         def pick(value, name, default):
             return value.get(name, default) if isinstance(value, dict) else value
@@ -146,7 +159,7 @@ class Population:
         no_iiv, fixed = _names(no_iiv), _names(fixed)
         for what, given in (("init", init), ("omega", omega), ("distribution", distribution),
                             ("covariates", covariates), ("iov", iov), ("no_iiv", no_iiv),
-                            ("fixed", fixed), ("prior", prior)):
+                            ("fixed", fixed), ("prior", prior), ("omega_by", omega_by)):
             _known(given if isinstance(given, (dict, list)) else (), model.parameters, what,
                    "parameter")
         if isinstance(error, dict):
@@ -161,7 +174,8 @@ class Population:
                 omega=float(pick(omega, name, 1.0)),
                 covariates={c: 0.0 for c in (covariates or {}).get(name, ())},
                 iov=name in (iov or {}), gamma=float((iov or {}).get(name, 0.3)),
-                fixed=name in fixed, prior=(prior or {}).get(name))
+                fixed=name in fixed, prior=(prior or {}).get(name),
+                omega_by=(omega_by or {}).get(name))
         errors = {}
         for out in model.outputs:
             if out in model.hazards:

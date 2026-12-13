@@ -33,6 +33,21 @@ read). `correlations` lists blocks of parameters whose random effects are correl
 a parameter to the initial standard deviation of a random effect per occasion, when the data
 have an occasion column.
 
+`omega_by` maps a parameter to a categorical covariate, and its random effect then has one
+standard deviation per level, for instance a larger omega in one arm:
+
+```python
+population = Population.build(model, omega=0.3, omega_by={"CL": "ARM"})
+```
+
+The results name them `omega_CL_ARM_A`, `omega_CL_ARM_B` and so on, in sorted order of the
+levels, and the first level's is `omega` of the parameter. Each is estimated from the subjects of
+its level, and each subject's random effect is drawn, weighted and simulated with the omega of its
+level. A numeric covariate with at most 10 values counts as categorical. Such a random effect
+cannot be in a correlation block. `Parameter.omega_levels` gives initial omegas by level label,
+and the population that a fit returns carries the estimates there, so that new subjects of any
+level can be conditioned on them.
+
 ## Priors
 
 `prior` maps a parameter to `(m, s)`: a normal prior on its typical value, on the transformed
