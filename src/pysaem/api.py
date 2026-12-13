@@ -198,6 +198,7 @@ def finish(eng: Engine, st: Settings, trace, clock=None) -> FitResult:
     ind = pd.DataFrame({"id": d.ids})
     psi_mode, psi_mean = eng.psi(mean + eta_mode), eng.psi(mean + cond.mean)
     shrinkage = {}
+    sds = eng.omega_matrix()
     for j, name in enumerate(eng.names):
         ind[f"{name}_mode"] = psi_mode[:, j]
         ind[f"{name}_mean"] = psi_mean[:, j]
@@ -205,13 +206,14 @@ def finish(eng: Engine, st: Settings, trace, clock=None) -> FitResult:
             ind[f"eta_{name}_mode"] = eta_mode[:, j]
             ind[f"eta_{name}_mean"] = cond.mean[:, j]
             ind[f"eta_{name}_sd"] = cond.sd[:, j]
-            # eta-shrinkage on the sd scale (Savic and Karlsson 2009)
-            w = eng.omega[j]
+            # eta-shrinkage on the sd scale (Savic and Karlsson 2009); with omega_by, of the
+            # random effects divided by the sd of each subject's level
+            w = sds[:, j]
             ddof = 1 if eng.N > 1 else 0
             shrinkage[name] = {
-                "mode": float(1 - eta_mode[:, j].std(ddof=ddof) / w),
-                "mean": float(1 - cond.mean[:, j].std(ddof=ddof) / w),
-                "samples": float(1 - cond.samples[:, :, j].std(ddof=ddof) / w),
+                "mode": float(1 - (eta_mode[:, j] / w).std(ddof=ddof)),
+                "mean": float(1 - (cond.mean[:, j] / w).std(ddof=ddof)),
+                "samples": float(1 - (cond.samples[:, :, j] / w).std(ddof=ddof)),
             }
     # draws of each subject's parameters, spread evenly over the kept iterations
     n_draws = len(cond.samples)
@@ -224,7 +226,8 @@ def finish(eng: Engine, st: Settings, trace, clock=None) -> FitResult:
     # BICc (Delattre, Lavielle and Poursat 2014): log(N) for the variances and correlations of
     # the random effects and for the typical value and covariate coefficients of a parameter
     # with a random effect, log(n_obs) for the other fixed effects and the error parameters
-    n_random = int((eng.omega_free & (eng.tie == np.arange(eng.P))).sum()) + len(eng.corr_pairs)
+    n_random = int((eng.omega_free & (eng.tie == np.arange(eng.P))).sum()) + len(eng.corr_pairs) \
+        + sum(len(v) for j, v in eng.omega_extra.items() if eng.omega_free[j] and eng.iiv[j])
     n_between = int(sum(f.sum() for j, f in enumerate(eng.coef_free) if eng.iiv[j]))
     n_fixed = int(sum(f.sum() for f in eng.coef_free)
                   + sum(len(eng.err_names[o]) for o in np.flatnonzero(eng.err_free))) - n_between
@@ -260,6 +263,12 @@ def finish(eng: Engine, st: Settings, trace, clock=None) -> FitResult:
                         f"the random effects of {eng.names[j]} and {eng.names[k]} look "
                         f"correlated ({r[a, b]:+.2f}): consider estimating their correlation")
     for j in iiv:
+        if eng.omega_free[j] and j in eng.omega_extra:
+            scale = max(abs(eng.coef[j][0]), 1e-12) if eng.tkind[j] == 0 else 1.0
+            levels = np.concatenate([[eng.omega[j]], eng.omega_extra[j]])
+            for a in np.flatnonzero(levels <= st.min_omega * scale * (1 + 1e-9)):
+                messages.append(f"{eng.omega_name(j, a)} is held at its floor min_omega: the data "
+                                f"support little variability on {eng.names[j]} at that level")
         if j < eng.p0 and eng.tkind[j] != 0 and eng.omega[j] > 1.5:
             messages.append(f"omega_{eng.names[j]} is very large ({eng.omega[j]:.2f} on the "
                             f"Gaussian scale): {eng.names[j]} may not be identifiable")
@@ -385,6 +394,9 @@ def _estimated(eng: Engine) -> Population:
         p["iiv"] = bool(eng.iiv[j])
         if eng.iiv[j]:
             p["omega"] = float(eng.omega[j])
+            if j in eng.omega_extra:
+                p["omega_levels"] = dict(zip(eng.omega_labels[j],
+                                             [p["omega"], *map(float, eng.omega_extra[j])]))
         p["covariates"] = {c: float(eng.coef[j][1 + k]) for k, c in enumerate(eng.cov_names[j])}
     for jj, name in enumerate(eng.iov_names):
         lead = eng.p0 + jj

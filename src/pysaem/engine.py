@@ -215,14 +215,15 @@ def _estep(rhs, jac, has_jac, out_fn, init, brk, inp, structure, targets, n, n_o
            dyn, max_steps, method, mmax, n_chunks,
            obs_ptr, obs_y, obs_gl, obs_out, obs_cens, obs_limit, obs_prev, hcol, hrep,
            ek, ea, eb, elog,
-           mean, chol, prec, tkind, tlo, thi, p0, iov_of, n_iov, sampled, n1, n2, n3, n4, block, scale2, scale3,
-           eta, uy, rng, pred, acc2, acc3, try3):
+           mean, chol_g, prec_g, grp, tkind, tlo, thi, p0, iov_of, n_iov, sampled, n1, n2, n3, n4, block,
+           scale2, scale3, eta, uy, rng, pred, acc2, acc3, try3):
     """One pass of the Metropolis kernels on every chain and subject: prior draws,
     random walk by component, random walk by block, prior draw of a group of components
     given the others. The last one lets a subject leave a wrong mode of a few parameters.
 
     eta, uy, rng and pred are updated in place; acc2, acc3 and try3 count
-    acceptances and trials per chunk and component.
+    acceptances and trials per chunk and component. chol_g and prec_g hold the prior of each
+    group of subjects sharing their sds, grp the group of each subject.
     """
     C, N, P = eta.shape
     total = C * N
@@ -270,6 +271,8 @@ def _estep(rhs, jac, has_jac, out_fn, init, brk, inp, structure, targets, n, n_o
             e = eta[c, i]
             state = rng[c, i]
             cur = 0
+            chol = chol_g[grp[i]]
+            prec = prec_g[grp[i]]
 
             _rows(mean[i], e, tkind, tlo, thi, iov_of, n_iov, rows[0:ko])
             st, _, _, _ = _solve_one(
@@ -596,6 +599,40 @@ def expanded(population: Population, data: Dataset) -> Population:
     return Population.from_dict(population.model, d)
 
 
+# a numeric covariate with more distinct values than this is not taken as categorical by omega_by
+MAX_LEVELS = 10
+
+
+def _ordered(labels) -> list:
+    try:
+        return sorted(labels, key=float)
+    except ValueError:
+        return sorted(labels)
+
+
+def _levels(data: Dataset, covariate: str, name: str, given) -> tuple:
+    """Level of each subject (0 for the first level) for omega_by, and the labels of the levels:
+    those of the data and those given an omega, in sorted order."""
+    codes = data.covariate_levels.get(covariate)
+    if covariate in data.covariate_groups:
+        cols = data.covariate_groups[covariate]
+        code = sum(k * np.asarray(data.covariates[c], float) for k, c in enumerate(cols, 1))
+        own = [codes[int(v)] for v in code]
+    elif covariate in data.covariates:
+        values = np.asarray(data.covariates[covariate], float)
+        if codes is not None:
+            own = [codes[int(v)] for v in values]
+        else:
+            if np.unique(values).size > MAX_LEVELS:
+                raise ValueError(f"{name}: omega_by needs a categorical covariate, and {covariate} "
+                                 f"takes {np.unique(values).size} values")
+            own = [f"{v:g}" for v in values]
+    else:
+        raise ValueError(f"{name}: covariate {covariate} of omega_by not found in the data")
+    labels = _ordered(set(own) | set(given))
+    return np.array([labels.index(v) for v in own], np.int64), labels
+
+
 def _warn_late_start(model, data, prob):
     # without t0, a solve starts at the subject's first record, which may not be time 0
     init = getattr(prob._lowered.symbolic, "init", ())
@@ -675,6 +712,28 @@ class Engine:
                     self.corr[j, k] = self.corr[k, j] = rho
                     self.corr_pairs.append((j, k))
                     self.corr_declared.append((j, k))
+
+        # omega_by: one sd per level of a categorical covariate; the first level's is omega[j],
+        # the others' omega_extra[j]; subjects with the same levels share their prior
+        self.omega_level = np.zeros((self.N, self.P), np.int64)
+        self.omega_extra, self.omega_labels, self.omega_cov = {}, {}, {}
+        for j, p in enumerate(params):
+            if p.omega_by is None:
+                continue
+            index, labels = _levels(data, p.omega_by, names[j], p.omega_levels)
+            empty = [lab for k, lab in enumerate(labels) if not (index == k).any()]
+            if not p.omega_fixed and (len(labels) < 2 or empty):
+                raise ValueError(f"{names[j]}: omega_by {p.omega_by} needs subjects at two levels "
+                                 f"or more and at every level given an omega (none at {empty})"
+                                 if empty else f"{names[j]}: omega_by {p.omega_by} takes a single "
+                                 "value in the data")
+            self.omega_level[:, j] = index
+            self.omega_cov[j], self.omega_labels[j] = p.omega_by, labels
+            self.omega[j] = p.omega_levels.get(labels[0], p.omega)
+            self.omega_extra[j] = np.array([p.omega_levels.get(lab, p.omega) for lab in labels[1:]],
+                                           float)
+        _, rep, grp = np.unique(self.omega_level, axis=0, return_index=True, return_inverse=True)
+        self.group_rep, self.omega_group = rep.astype(np.int64), grp.reshape(-1).astype(np.int64)
 
         # fixed effects: per parameter, a design (intercept, covariates) and its coefficients
         self.cov_names, self.design, self.coef, self.coef_free = [], [], [], []
@@ -782,8 +841,11 @@ class Engine:
             out[..., j] += phi[..., subject, self.p0 + k * self.n_iov + jj]
         return self.psi(out)
 
-    def omega_name(self, j) -> str:
-        """Reporting name of the sd of random effect j: omega_X, or gamma_X for an occasion."""
+    def omega_name(self, j, level=0) -> str:
+        """Reporting name of the sd of random effect j: omega_X, omega_X_COV_LEVEL with
+        omega_by, or gamma_X for an occasion."""
+        if j in self.omega_extra:
+            return f"omega_{self.names[j]}_{self.omega_cov[j]}_{self.omega_labels[j][level]}"
         if j < self.p0:
             return f"omega_{self.names[j]}"
         return f"gamma_{self.iov_names[(j - self.p0) % self.n_iov]}"
@@ -903,9 +965,37 @@ class Engine:
              (np.ascontiguousarray(pred), self.data.grid_ptr, *self._obs_args(), uy))
         return uy
 
+    def omega_matrix(self, omega=None) -> np.ndarray:
+        """sd of each random effect for each subject (subjects, P): omega, or the omega of the
+        subject's level for a parameter with omega_by."""
+        omega = self.omega if omega is None else np.asarray(omega, float)
+        W = np.repeat(omega[None], self.N, 0)
+        for j, extra in self.omega_extra.items():
+            W[:, j] = np.concatenate([[omega[j]], extra])[self.omega_level[:, j]]
+        return W
+
+    def prior_groups(self, omega, sampled):
+        """prior for each group of subjects that share their sds, stacked (groups, P, P), and
+        the group of each subject."""
+        if not self.omega_extra:
+            return (*(x[None] for x in self.prior(omega, sampled)),
+                    np.zeros(self.N, np.int64))
+        W = self.omega_matrix(omega)
+        parts = [self.prior(W[r], sampled) for r in self.group_rep]
+        return (*(np.stack(x) for x in zip(*parts)), self.omega_group)
+
+    def prior_subjects(self, omega, sampled):
+        """Covariance, Cholesky factor and inverse of the sampled random effects of each subject
+        (subjects, len(sampled), len(sampled))."""
+        sampled = np.asarray(sampled, np.int64)
+        cov, chol, prec, grp = self.prior_groups(omega, sampled)
+        ix = np.ix_(range(len(cov)), sampled, sampled)
+        return cov[ix][grp], chol[ix][grp], prec[ix][grp]
+
     def prior(self, omega, sampled):
         """Covariance of the sampled random effects with its Cholesky factor and its
-        inverse, each embedded in a (P, P) array that is zero elsewhere."""
+        inverse, each embedded in a (P, P) array that is zero elsewhere, for the sds omega (the
+        first level of each omega_by covariate)."""
         sampled = np.asarray(sampled, np.int64)
         cov = np.zeros((self.P, self.P))
         chol = np.zeros((self.P, self.P))
@@ -925,10 +1015,17 @@ class Engine:
         sampled = np.asarray(sampled, np.int64)
         if not sampled.size:
             return np.zeros(e.shape[:-1])
-        _, chol, prec = self.prior(omega, sampled)
-        x = e[..., sampled]
-        quad = np.einsum("...a,ab,...b->...", x, prec[np.ix_(sampled, sampled)], x)
-        logdet = 2 * np.log(chol[sampled, sampled]).sum()
+        if not self.omega_extra:
+            _, chol, prec = self.prior(omega, sampled)
+            x = e[..., sampled]
+            quad = np.einsum("...a,ab,...b->...", x, prec[np.ix_(sampled, sampled)], x)
+            logdet = 2 * np.log(chol[sampled, sampled]).sum()
+        else:
+            # e is (..., subjects, P): each subject with the prior of its levels
+            _, chol, prec = self.prior_subjects(omega, sampled)
+            x = e[..., sampled]
+            quad = np.einsum("...na,nab,...nb->...n", x, prec, x)
+            logdet = 2 * np.log(np.einsum("naa->na", chol)).sum(-1)
         return -0.5 * quad - 0.5 * logdet - 0.5 * sampled.size * math.log(2 * math.pi)
 
     def estep(self, eta, rng, omega, sampled, mcmc, block, scale2, scale3):
@@ -937,7 +1034,7 @@ class Engine:
         Returns uy, pred and the acceptance rates of kernels 2 and 3 by parameter.
         """
         C = eta.shape[0]
-        _, chol, prec = self.prior(np.asarray(omega, float), sampled)
+        _, chol, prec, grp = self.prior_groups(np.asarray(omega, float), sampled)
         args = self.prob.kernel_args(C)
         chunks = args[-1]
         uy = np.empty((C, self.N))
@@ -946,8 +1043,8 @@ class Engine:
         acc3 = np.zeros((chunks, self.P))
         try3 = np.zeros((chunks, self.P))
         call(_estep, self.prob._entries,
-             (*args, *self._obs_args(), self.mean(), chol, prec,
-              self.tkind, self.tlo, self.thi, self.p0, self.iov_of, max(self.n_iov, 1),
+             (*args, *self._obs_args(), self.mean(), np.ascontiguousarray(chol),
+              np.ascontiguousarray(prec), grp, self.tkind, self.tlo, self.thi, self.p0, self.iov_of, max(self.n_iov, 1),
               np.ascontiguousarray(sampled, np.int64),
               int(mcmc[0]), int(mcmc[1]), int(mcmc[2]), int(mcmc[3]) if len(mcmc) > 3 else 0,
               int(block),

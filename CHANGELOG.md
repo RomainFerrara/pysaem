@@ -4,6 +4,18 @@ All notable changes to PySAEM are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `omega_by`: one standard deviation of a random effect per level of a categorical covariate,
+  reported as `omega_X_COV_LEVEL`, with standard errors, simulations and individual forecasts
+  that use the omega of each subject's level.
+
+### Documentation
+
+- The checks page says when to confirm the Wald intervals with the profile or the bootstrap.
+
 ## 0.3.1 - 2026-12-12
 
 ### Fixed

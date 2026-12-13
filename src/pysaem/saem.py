@@ -135,6 +135,8 @@ def estimates(eng: Engine) -> dict:
         # one sd per parameter with occasions: reported once, as gamma
         if (eng.iiv[j] or j in eng.collapsed) and eng.tie[j] == j:
             out[eng.omega_name(j)] = float(eng.omega[j])
+            for level, value in enumerate(eng.omega_extra.get(j, ()), 1):
+                out[eng.omega_name(j, level)] = float(value)
     for j, k in eng.corr_declared:
         out[f"corr_{eng.names[j]}_{eng.names[k]}"] = float(eng.corr[j, k])
     for o, output in enumerate(eng.model.outputs):
@@ -172,6 +174,8 @@ def run(eng: Engine, st: Settings, on_progress=None) -> Trace:
     scale3 = np.repeat(scale2[:, None], P + 1, 1)
     s1 = np.zeros((N, P))
     s2 = np.zeros((P, P))
+    # per subject, the second moments of the parameters with omega_by
+    s2d = np.zeros((N, P))
     s_err = np.zeros(eng.model.n_outputs)
     names = list(estimates(eng))
     values, indicator, series = [], [], []
@@ -230,8 +234,9 @@ def run(eng: Engine, st: Settings, on_progress=None) -> Trace:
         moved = sampled[np.isfinite(acc3[sampled])]
         scale3[moved, block] *= 1 + 0.4 * (acc3[moved] - 0.4)
         # a flat likelihood would let the scales grow without bound
-        scale2[sampled] = np.minimum(scale2[sampled], 3 * omega[sampled])
-        scale3[sampled] = np.minimum(scale3[sampled], 3 * omega[sampled, None])
+        top = eng.omega_matrix(omega).max(0) if eng.omega_extra else omega
+        scale2[sampled] = np.minimum(scale2[sampled], 3 * top[sampled])
+        scale3[sampled] = np.minimum(scale3[sampled], 3 * top[sampled, None])
 
         ok = np.isfinite(uy)
         if ok.mean() < 0.5:
@@ -248,12 +253,25 @@ def run(eng: Engine, st: Settings, on_progress=None) -> Trace:
         gamma = 1.0 if k <= k_end1 else 1.0 / (k - k_end1) ** st.smoothing_exponent
         s1 += gamma * (phi.mean(0) - s1)
         s2 += gamma * (np.einsum("cna,cnb->ab", phi, phi) / C - s2)
+        if eng.omega_extra:
+            s2d += gamma * ((phi ** 2).mean(0) - s2d)
         _update_fixed(eng, s1, sampled, omega)
         m = eng.mean()
         cov = (s2 - s1.T @ m - m.T @ s1 + m.T @ m) / N
         held_now = np.zeros(P, bool)
         for j in sampled:
-            if eng.omega_free[j]:
+            if eng.omega_free[j] and j in eng.omega_extra:
+                # one variance per level: the mean square of its subjects' random effects
+                level = eng.omega_level[:, j]
+                sq = np.bincount(level, s2d[:, j] - 2 * s1[:, j] * m[:, j] + m[:, j] ** 2)
+                w2 = np.maximum(sq / np.bincount(level, minlength=len(sq)), 1e-12)
+                old = np.concatenate([[eng.omega[j]], eng.omega_extra[j]]) ** 2
+                if annealing:
+                    held_now[j] = bool((w2 < st.annealing * old).any())
+                    w2 = np.maximum(w2, st.annealing * old)
+                eng.omega[j] = math.sqrt(w2[0])
+                eng.omega_extra[j][:] = np.sqrt(w2[1:])
+            elif eng.omega_free[j]:
                 w2 = max(cov[j, j], 1e-12)
                 if annealing:
                     held_now[j] = w2 < st.annealing * eng.omega[j] ** 2
@@ -271,6 +289,15 @@ def run(eng: Engine, st: Settings, on_progress=None) -> Trace:
         elif st.min_omega > 0:
             for j in iiv_idx:
                 scale = max(abs(eng.coef[j][0]), 1e-12) if eng.tkind[j] == 0 else 1.0
+                if eng.omega_free[j] and j in eng.omega_extra:
+                    # a level below the floor is held there; all levels below it end the effect
+                    floor = st.min_omega * scale
+                    levels = np.concatenate([[eng.omega[j]], eng.omega_extra[j]])
+                    if (levels >= floor).any():
+                        eng.omega[j] = max(eng.omega[j], floor)
+                        eng.omega_extra[j][:] = np.maximum(eng.omega_extra[j], floor)
+                        continue
+                    eng.omega_extra[j][:] = 0.0
                 if eng.omega_free[j] and eng.omega[j] < st.min_omega * scale:
                     # boundary reached: the parameter loses its random effect for good
                     eng.iiv[j], eng.omega[j] = False, 0.0
@@ -296,6 +323,7 @@ def run(eng: Engine, st: Settings, on_progress=None) -> Trace:
             phi += shift
             # the statistics follow the shift
             s2 += shift.T @ s1 + s1.T @ shift + shift.T @ shift
+            s2d += 2 * shift * s1 + shift ** 2
             s1 += shift
         _update_error(eng, eng.gather(pred), gamma, s_err, annealing, st.annealing)
 
@@ -309,7 +337,8 @@ def run(eng: Engine, st: Settings, on_progress=None) -> Trace:
         series.append(_series(eng))
         if averaging and k > k_end1:
             snapshots.append(([c.copy() for c in eng.coef], eng.omega ** 2, eng.corr.copy(),
-                              eng.ea.copy(), eng.eb.copy(), len(eng.collapsed)))
+                              eng.ea.copy(), eng.eb.copy(), len(eng.collapsed),
+                              {j: v ** 2 for j, v in eng.omega_extra.items()}))
 
         phase = "exploratory" if k <= k_end1 else "smoothing"
         if on_progress and on_progress({"iteration": k, "n_iterations": total, "phase": phase,
@@ -346,6 +375,8 @@ def run(eng: Engine, st: Settings, on_progress=None) -> Trace:
         for j in range(P):
             eng.coef[j][:] = np.mean([w[0][j] for w in window], 0)
         eng.omega[:] = np.sqrt(np.mean([w[1] for w in window], 0))
+        for j in eng.omega_extra:
+            eng.omega_extra[j][:] = np.sqrt(np.mean([w[6][j] for w in window], 0))
         eng.corr[:] = np.mean([w[2] for w in window], 0)
         eng.ea[:] = np.mean([w[3] for w in window], 0)
         eng.eb[:] = np.mean([w[4] for w in window], 0)
@@ -402,10 +433,15 @@ def _update_fixed(eng: Engine, s1, sampled, omega):
             if free.any():
                 target = s1[:, j] - X[:, ~free] @ eng.coef[j][~free]
                 rows = X[:, free]
+                unit = omega[j]
+                if j in eng.omega_extra:
+                    # each subject weighted by the inverse sd of its level: generalised least squares
+                    inv = 1.0 / np.maximum(eng.omega_matrix(omega)[:, j], 1e-300)
+                    rows, target, unit = rows * inv[:, None], target * inv, 1.0
                 if eng.prior_prec[j] > 0 and free[0]:
                     # one more row: the prior as an observation of the intercept, weighted so
                     # that the squares are on the scale of the squares of the subjects
-                    w = math.sqrt(eng.prior_prec[j]) * omega[j]
+                    w = math.sqrt(eng.prior_prec[j]) * unit
                     row = np.zeros(int(free.sum()))
                     row[0] = w
                     rows = np.vstack([rows, row])
@@ -492,6 +528,7 @@ def _series(eng: Engine) -> np.ndarray:
         level = 1.0 if eng.elog[o] else max(
             float(np.median(y[eng.data.obs_out == o])) if (eng.data.obs_out == o).any() else 1.0, 1e-12)
         parts.append(np.array([eng.ea[o] / level if w == "a" else eng.eb[o] for w in which]))
+    parts += [eng.omega_extra[j] / scale[j] for j in sorted(eng.omega_extra)]
     return np.concatenate(parts)
 
 
@@ -519,6 +556,9 @@ def _precision(eng: Engine) -> np.ndarray:
         level = 1.0 if eng.elog[o] else max(float(np.median(y[eng.data.obs_out == o])) if n > 1 else 1.0, 1e-12)
         parts.append(np.array([eng.ea[o] / level if w == "a" else eng.eb[o] for w in which])
                      / math.sqrt(2 * n))
+    for j in sorted(eng.omega_extra):
+        n_level = np.bincount(eng.omega_level[:, j], minlength=len(eng.omega_extra[j]) + 1)[1:]
+        parts.append(eng.omega_extra[j] / scale[j] / np.sqrt(2 * np.maximum(n_level, 1)))
     return np.concatenate(parts)
 
 
@@ -766,7 +806,7 @@ def _scoring(eng: Engine, phi, idx, follow=None):
         J = np.where(valid[..., None], raw[..., np.searchsorted(every, iiv)], 0.0)
         alone = [q for q, (j, _) in enumerate(owners) if not eng.iiv[j]]
         key = (tuple(iiv), tuple(owners[q] for q in alone))
-        prec = eng.prior(eng.omega, iiv)[2][np.ix_(iiv, iiv)]
+        prec = eng.prior_subjects(eng.omega, iiv)[2]
         G = follow.track(key, prec)
         follow.update(
             key, np.add.reduceat(np.einsum("co,coa,cob->oab", w, J, J), ptr, 0) / C,
@@ -776,7 +816,7 @@ def _scoring(eng: Engine, phi, idx, follow=None):
             track[np.ix_(range(eng.N), iiv, alone)] = G
             # the predictions respond to the fixed effect net of the shift it brings
             D = D + np.einsum("coa,oaq->coq", J, track[eng.obs_subject][:, iiv])
-            pull = np.einsum("ab,nbq->naq", prec, track[:, iiv])
+            pull = np.einsum("nab,nbq->naq", prec, track[:, iiv])
             grad_prior = -np.einsum("cna,naq->q", eta[:, :, iiv], pull)
             info_prior = C * np.einsum("nap,naq->pq", track[:, iiv], pull)
     # a prior on a typical value, counted once per chain as the data are

@@ -46,7 +46,8 @@ data file can also be given directly: `pysaem fit MODEL.json DATA.csv`.
   with a delay, a fraction or a duration.
 - `population`: one entry per parameter, with `init`, `distribution` (`lognormal` by default,
   `normal`, or `logitnormal` with `bounds`), `omega`, `iiv = false`, `fixed`, `covariates`, `iov`,
-  `gamma` and `prior = [m, s]`, a prior on the typical value described in
+  `gamma`, `omega_by` (a categorical covariate with one omega per level) and `prior = [m, s]`, a
+  prior on the typical value described in
   [Population model](population.md). Then `error`, one of `constant`, `proportional`, `combined1`, `combined2` and
   `exponential`, or one per output, a hazard output taking `hazard` by itself. Then
   `correlations`, as blocks of parameters.
