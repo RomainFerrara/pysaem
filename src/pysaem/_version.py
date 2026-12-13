@@ -1,3 +1,3 @@
 """The version of PySAEM, read by the package, its results and its build."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
