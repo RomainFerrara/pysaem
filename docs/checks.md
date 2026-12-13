@@ -41,6 +41,13 @@ the level (Venzon and Moolgavkar 1988): an interval that the standard errors fro
 information matrix cannot give when the likelihood is far from quadratic, for instance near a
 boundary. A side the grid does not reach is `nan`.
 
+The 95 % intervals that `fit` reports are Wald intervals, the estimate plus or minus 1.96
+standard errors on the scale of the parameter. In the [benchmark](vignettes/benchmark_details.md),
+their 97.5 % version contained the true typical value in 72 % of the datasets for the absorption
+rate and the central volume of the design with an absorption lag, and in 74 % for Km on the
+design with linear and saturable elimination. On models of this kind, an interval meant for a
+report is better checked with the profile or the bootstrap.
+
 ## Bootstrap
 
 ```python
